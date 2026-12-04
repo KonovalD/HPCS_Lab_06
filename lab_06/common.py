@@ -3,6 +3,7 @@ import json
 import os
 import platform
 import statistics
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -30,6 +31,7 @@ WARMUP_STEPS = 10
 MEASURED_STEPS = 50
 PHYSICAL_CORES = 14  # i7-13650HX, from Win32_Processor.NumberOfCores
 EVAL_BATCH = 1024
+PG_TIMEOUT_SECONDS = 300  # collectives/rendezvous fail after 5 min instead of the 30 min default
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -89,6 +91,41 @@ def set_num_threads() -> int:
     n_th = get_num_threads()
     torch.set_num_threads(n_th)
     return n_th
+
+
+def build_attempt_store(rank: int, world: int) -> "torch.distributed.Store":
+    """Store client namespaced by torchrun restart attempt.
+
+    The static rendezvous reuses one agent TCPStore across restarts, so without a prefix the
+    restarted workers read stale gloo addresses of the dead attempt and hang.
+    """
+    import torch.distributed as dist
+
+    use_agent_store = os.environ.get("TORCHELASTIC_USE_AGENT_STORE") == str(True)
+    store = dist.TCPStore(os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]),
+                          world_size=world, is_master=rank == 0 and not use_agent_store,
+                          timeout=timedelta(seconds=PG_TIMEOUT_SECONDS), use_libuv=False)
+    attempt = os.environ.get("TORCHELASTIC_RESTART_COUNT", "0")
+    return dist.PrefixStore(f"attempt_{attempt}", store)
+
+
+def create_process_group() -> tuple[int, int]:
+    """init_process_group("gloo") on a per-attempt store; returns (rank, world)."""
+    import torch.distributed as dist
+    from store_patch import patch_tcp_store
+
+    patch_tcp_store()
+    rank, world = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
+    dist.init_process_group(backend="gloo", store=build_attempt_store(rank, world), rank=rank,
+                            world_size=world, timeout=timedelta(seconds=PG_TIMEOUT_SECONDS))
+    return rank, world
+
+
+def build_dist_loader(train: TensorDataset, batch_per_proc: int, rank: int, world: int) -> DataLoader:
+    from torch.utils.data.distributed import DistributedSampler
+
+    sampler = DistributedSampler(train, num_replicas=world, rank=rank, shuffle=True, seed=SEED)
+    return DataLoader(train, batch_size=batch_per_proc, sampler=sampler, drop_last=True)
 
 
 def get_data_path() -> Path:

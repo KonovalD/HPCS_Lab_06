@@ -3,3 +3,6 @@
 .env
 __pycache__/
 logs/
+
+lab_06/runs
+lab_06/results
